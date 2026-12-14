@@ -576,6 +576,64 @@ def _sanitize_value(value):
         return [_sanitize_value(v) for v in value]
     return str(value)
 
+def _set_idprop_value(id_holder, name, value):
+    """Write an IDProperty value the same way the UI does: in place, through
+    the RNA path, preserving the property node type (float vs double),
+    overridable flag and ui data.
+
+    Plain ``holder[name] = value`` replaces the node (a Python float always
+    creates a double node, even over an existing float one). On a library
+    override this silently breaks override reconciliation: at save time the
+    diff skips the type-mismatched path, the override operation is cleaned
+    up, and on reload the value is rebuilt from the reference.
+    Falls back to plain assignment when the property does not exist yet
+    (e.g. setups that differ between source and target)."""
+    try:
+        setattr(id_holder, '["' + name + '"]', value)
+    except (AttributeError, TypeError):
+        id_holder[name] = value
+
+def _get_driven_paths(obj):
+    """RNA data paths driven on the given object (empty set when none)."""
+    driven = set()
+    try:
+        anim_data = obj.animation_data
+    except (AttributeError, ReferenceError):
+        return driven
+    if anim_data is None:
+        return driven
+    try:
+        drivers = anim_data.drivers
+    except (AttributeError, ReferenceError):
+        return driven
+    if not drivers:
+        return driven
+    for fcurve in drivers:
+        try:
+            driven.add(fcurve.data_path)
+        except (AttributeError, ReferenceError):
+            pass
+    return driven
+
+def _is_same_value(current, value):
+    """True when writing value would not change anything."""
+    try:
+        if isinstance(current, bool) or isinstance(value, bool):
+            return bool(current == value)
+        if isinstance(current, (int, float)) and isinstance(value, (int, float)):
+            return bool(current == value)
+        if isinstance(current, str) and isinstance(value, str):
+            return bool(current == value)
+        if hasattr(current, "__len__") and hasattr(value, "__len__") \
+                and not isinstance(current, (str, bytes)) and not isinstance(value, (str, bytes)):
+            try:
+                return bool(list(current) == list(value))
+            except Exception:
+                return False
+        return bool(current == value)
+    except Exception:
+        return False
+
 def copyModifierParams(self, context):
     global _copied_modifier_data
     obj = context.active_object
@@ -639,10 +697,17 @@ def copyModifierParams(self, context):
         })
 
     custom_props = []
+    try:
+        obj_rna_ui = obj.get("_RNA_UI", {})
+    except TypeError:
+        obj_rna_ui = {}
     for name, value, rna, is_overridable in getProperties(obj):
         try:
             sanitized = _sanitize_value(value)
-            custom_props.append({"name": name, "value": sanitized})
+            entry = {"name": name, "value": sanitized, "is_overridable": bool(is_overridable)}
+            if obj_rna_ui and name in obj_rna_ui:
+                entry["rna_ui"] = _sanitize_value(obj_rna_ui[name])
+            custom_props.append(entry)
         except:
             pass
 
@@ -677,6 +742,12 @@ def pasteModifierParams(self, context):
     used_names = set()
     skip_modifier_types = {'CLOTH', 'COLLISION', 'DYNAMIC_PAINT', 'EXPLODE', 'FLUID', 'OCEAN', 'PARTICLE_SYSTEM', 'SOFT_BODY', 'SURFACE'}
 
+    # Never touch driven values: the driver owns them and would overwrite
+    # any pasted value on the next evaluation/reload anyway.
+    driven_paths = _get_driven_paths(obj)
+    skipped_driven = 0
+    skipped_same = 0
+
     for idx, src_mod in enumerate(_copied_modifier_data["modifiers"]):
         target_mod = None
 
@@ -705,17 +776,35 @@ def pasteModifierParams(self, context):
         for prop_name, prop_value in src_mod["params"].items():
             if prop_name in skip_props:
                 continue
+            if 'modifiers["' + target_mod.name + '"].' + prop_name in driven_paths:
+                skipped_driven += 1
+                continue
             rna_prop = target_mod.bl_rna.properties.get(prop_name)
             if rna_prop is None or rna_prop.type not in safe_types:
                 continue
+            try:
+                if _is_same_value(getattr(target_mod, prop_name), prop_value):
+                    skipped_same += 1
+                    continue
+            except Exception:
+                pass
             try:
                 setattr(target_mod, prop_name, prop_value)
             except:
                 pass
 
         for iname, ientry in src_mod.get("input_params", {}).items():
+            if 'modifiers["' + target_mod.name + '"]["' + iname + '"]' in driven_paths:
+                skipped_driven += 1
+                continue
             try:
-                target_mod[iname] = ientry["value"]
+                try:
+                    if _is_same_value(target_mod[iname], ientry["value"]):
+                        skipped_same += 1
+                        continue
+                except (KeyError, TypeError):
+                    pass
+                _set_idprop_value(target_mod, iname, ientry["value"])
                 if "rna_ui" in ientry:
                     target_mod.id_properties_ui(iname).update_from(ientry["rna_ui"])
                 target_mod.property_overridable_library_set(f'["{iname}"]', ientry.get("is_overridable", True))
@@ -723,14 +812,49 @@ def pasteModifierParams(self, context):
                 pass
 
     for cp in _copied_modifier_data["custom_properties"]:
+        if '["' + cp["name"] + '"]' in driven_paths:
+            skipped_driven += 1
+            continue
         try:
-            obj[cp["name"]] = cp["value"]
+            try:
+                if _is_same_value(obj[cp["name"]], cp["value"]):
+                    skipped_same += 1
+                    continue
+            except (KeyError, TypeError):
+                pass
+            _set_idprop_value(obj, cp["name"], cp["value"])
+            if "rna_ui" in cp:
+                try:
+                    obj.id_properties_ui(cp["name"]).update_from(cp["rna_ui"])
+                except:
+                    pass
+            try:
+                obj.property_overridable_library_set(f'["{cp["name"]}"]', cp.get("is_overridable", True))
+            except:
+                pass
         except:
             pass
 
+    # On library overrides, edited values only survive save/reload if their
+    # override operations exist. Reconcile them now (auto-creates REPLACE
+    # operations for values differing from the reference).
+    try:
+        if obj.override_library is not None:
+            obj.override_library.operations_update()
+    except:
+        pass
+
     count_mods = len(_copied_modifier_data["modifiers"])
     count_cp = len(_copied_modifier_data["custom_properties"])
-    self.report({'INFO'}, f"Pasted {count_mods} modifier(s) and {count_cp} custom propert{'y' if count_cp == 1 else 'ies'} to {obj.name}")
+    message = f"Pasted {count_mods} modifier(s) and {count_cp} custom propert{'y' if count_cp == 1 else 'ies'} to {obj.name}"
+    skipped = []
+    if skipped_same:
+        skipped.append(f"{skipped_same} already identical")
+    if skipped_driven:
+        skipped.append(f"{skipped_driven} driven")
+    if skipped:
+        message += " (" + ", ".join(skipped) + " - skipped)"
+    self.report({'INFO'}, message)
     return {'FINISHED'}
 
 # -----------------------------------------------------------------------------
