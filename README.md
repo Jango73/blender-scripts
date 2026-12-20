@@ -14,6 +14,9 @@ Blender utility scripts for various versions.
 * Remove rotation keyframes of selected objects (and its bones if armature) for the current frame time
 * Remove scale keyframes of selected objects (and its bones if armature) for the current frame time
 
+### rename_utilities.py
+* Find and replace a string in all names of the selected objects, the current scene, or the whole file (objects, collections, cameras, lights, data, materials, node trees, actions/NLA/drivers, bones, vertex groups, modifiers, shape keys, UV/color attributes, custom property keys, etc.)
+
 ## Scripts for Blender 2.9, in /v2.9
 
 ### armature_utilities.py
